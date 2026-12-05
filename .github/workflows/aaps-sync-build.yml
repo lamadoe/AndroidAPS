@@ -1,0 +1,215 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# AAPS: Upstream-Abgleich + Build (fullRelease)
+#
+# Manuell auslösen unter: Actions → "AAPS: Upstream-Abgleich + Build" → Run workflow
+#
+# Ablauf:
+#   1. Abgleich: master dieses Forks wird mit nightscout/AndroidAPS:master
+#      zusammengeführt (wie "Sync fork" auf GitHub).
+#   2. Build:    offizielle Variante fullRelease (Telefon + Wear), signiert mit
+#      dem eigenen Keystore aus den Secrets.
+#   3. Ablage:   APKs als GitHub-Artefakt des Workflow-Laufs (Download unten
+#      auf der Seite des Laufs, Aufbewahrung 14 Tage).
+#
+# Benötigte Secrets (Settings → Secrets and variables → Actions):
+#   UPSTREAM_SYNC_TOKEN  Fine-grained PAT nur für lamadoe/AndroidAPS mit
+#                        "Contents: Read and write" und "Workflows: Read and write"
+#   KEYSTORE_SET         wie bei "AAPS CI" (oder alternativ die Einzel-Secrets
+#                        KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)
+# ─────────────────────────────────────────────────────────────────────────────
+name: "AAPS: Upstream-Abgleich + Build"
+
+run-name: "AAPS Build fullRelease – Abgleich: ${{ inputs.sync_upstream && 'ja' || 'nein' }} – gestartet von ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: 'Vor dem Build mit nightscout/AndroidAPS (master) abgleichen'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aaps-sync-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: nightscout/AndroidAPS
+  BRANCH: master
+  BUILD_VARIANT: fullRelease
+  VARIANT_FLAVOR: full
+  VARIANT_TYPE: release
+
+jobs:
+  sync:
+    name: 1 · Abgleich mit offiziellem Repository
+    if: ${{ inputs.sync_upstream }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fork-Branch mit Upstream zusammenführen
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "❌ Secret UPSTREAM_SYNC_TOKEN fehlt (Fine-grained PAT mit Contents + Workflows: Read and write)."
+            exit 1
+          fi
+          set +e
+          RESPONSE=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch="$BRANCH" 2>&1)
+          RC=$?
+          set -e
+          echo "$RESPONSE"
+          if [ $RC -ne 0 ]; then
+            if echo "$RESPONSE" | grep -q "409"; then
+              echo "❌ Merge-Konflikt: Der Fork weicht so ab, dass GitHub nicht automatisch zusammenführen kann."
+              echo "   Bitte einmal manuell abgleichen (Sync fork → Discard/Update) und den Workflow erneut starten."
+            else
+              echo "❌ Abgleich fehlgeschlagen. Häufige Ursache: Token ohne Recht 'Workflows: Read and write'."
+            fi
+            exit 1
+          fi
+          MERGE_TYPE=$(echo "$RESPONSE" | jq -r '.merge_type // "unbekannt"')
+          case "$MERGE_TYPE" in
+            none)         echo "ℹ️ Bereits aktuell – keine neuen Änderungen im offiziellen Repository." ;;
+            fast-forward) echo "✅ Fork per Fast-Forward aktualisiert." ;;
+            merge)        echo "✅ Änderungen per Merge-Commit übernommen." ;;
+            *)            echo "ℹ️ Ergebnis: $MERGE_TYPE" ;;
+          esac
+          echo "### Abgleich: \`$MERGE_TYPE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: 2 · Build fullRelease + Ablage als Artefakt
+    needs: sync
+    # läuft auch, wenn der Abgleich bewusst übersprungen wurde – aber nicht, wenn er fehlschlug
+    if: ${{ always() && (needs.sync.result == 'success' || needs.sync.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keystore-Secrets einlesen
+        env:
+          S_KEYSTORE_SET: ${{ secrets.KEYSTORE_SET }}
+          S_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          DELIM="AAPS_EOF_$(openssl rand -hex 16)"
+          emit() { printf '%s<<%s\n%s\n%s\n' "$1" "$DELIM" "$2" "$DELIM" >> "$GITHUB_ENV"; }
+          emit_masked() { echo "::add-mask::$2"; emit "$1" "$2"; }
+          if [ -n "$S_KEYSTORE_SET" ]; then
+            DECODED=$(printf '%s' "$S_KEYSTORE_SET" | base64 -d)
+            emit_masked KEYSTORE_BASE64   "$(printf '%s' "$DECODED" | cut -d'|' -f1)"
+            emit_masked KEYSTORE_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f2)"
+            emit_masked KEY_ALIAS         "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
+            emit_masked KEY_PASSWORD      "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
+            echo "✅ Keystore-Parameter aus KEYSTORE_SET gelesen"
+          else
+            emit KEYSTORE_BASE64   "$S_KEYSTORE_BASE64"
+            emit KEYSTORE_PASSWORD "$S_KEYSTORE_PASSWORD"
+            emit KEY_ALIAS         "$S_KEY_ALIAS"
+            emit KEY_PASSWORD      "$S_KEY_PASSWORD"
+            echo "ℹ️ KEYSTORE_SET nicht gesetzt – Einzel-Secrets werden verwendet"
+          fi
+
+      - name: Secrets prüfen
+        run: |
+          MISSING=0
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then echo "❌ Fehlt: $v"; MISSING=1; fi
+          done
+          [ "$MISSING" -eq 0 ] || { echo "🛑 Keystore-Secrets unvollständig."; exit 1; }
+          echo "✅ Alle Keystore-Secrets vorhanden."
+
+      - name: Keystore dekodieren und prüfen
+        run: |
+          mkdir -p "$RUNNER_TEMP/keystore"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore/keystore.jks"
+          echo "test" > dummy.txt && zip -q dummy.jar dummy.txt
+          if ! jarsigner -keystore "$RUNNER_TEMP/keystore/keystore.jks" \
+                -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+                dummy.jar "$KEY_ALIAS" > /dev/null 2>&1; then
+            echo "❌ Keystore, Alias oder Passwort falsch."
+            exit 1
+          fi
+          rm -f dummy.txt dummy.jar
+          echo "✅ Keystore gültig."
+
+      - name: Quellcode auschecken (aktueller Stand nach Abgleich)
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+
+      - name: Version und JDK bestimmen
+        run: |
+          VERSION=$(grep 'val appVersion' buildSrc/src/main/kotlin/Versions.kt | awk -F '"' '{print $2}')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          JAVA_VERSION=$(jq -r '.default' .github/jdk-map.json)
+          while IFS=$'\t' read -r pattern jdk; do
+            if [[ "$VERSION" == $pattern ]]; then JAVA_VERSION="$jdk"; break; fi
+          done < <(jq -r '.mappings[] | "\(.pattern)\t\(.jdk)"' .github/jdk-map.json)
+          {
+            echo "VERSION=$VERSION"
+            echo "SHORT_SHA=$SHORT_SHA"
+            echo "JAVA_VERSION=$JAVA_VERSION"
+          } >> "$GITHUB_ENV"
+          echo "ℹ️ AAPS $VERSION (Commit $SHORT_SHA) → JDK $JAVA_VERSION"
+
+      - name: JDK einrichten
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: APKs bauen (Telefon + Wear)
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assemble${BUILD_VARIANT} :wear:assemble${BUILD_VARIANT} \
+            -Dorg.gradle.jvmargs="-Xmx8g -XX:+UseParallelGC -Xss4m" \
+            -Dkotlin.daemon.jvm.options="-Xmx2g" \
+            -Dkotlin.compiler.execution.strategy="in-process" \
+            -Dorg.gradle.daemon=true \
+            -Dorg.gradle.workers.max=8 \
+            -Dorg.gradle.caching=true \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/keystore/keystore.jks" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+
+      - name: APKs umbenennen
+        run: |
+          mkdir -p dist
+          mv app/build/outputs/apk/${VARIANT_FLAVOR}/${VARIANT_TYPE}/*.apk  "dist/aaps-${VERSION}-${SHORT_SHA}.apk"
+          mv wear/build/outputs/apk/${VARIANT_FLAVOR}/${VARIANT_TYPE}/*.apk "dist/aaps-wear-${VERSION}-${SHORT_SHA}.apk"
+          ls -lh dist
+
+      - name: APKs als Artefakt ablegen
+        uses: actions/upload-artifact@v4
+        with:
+          name: aaps-${{ env.VERSION }}-${{ env.SHORT_SHA }}
+          path: dist/*.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Zusammenfassung
+        run: |
+          {
+            echo "### AAPS ${VERSION} (fullRelease) gebaut"
+            echo "- Commit: \`${SHORT_SHA}\`"
+            echo "- Download: Abschnitt **Artifacts** unten auf dieser Seite (ZIP, 14 Tage verfügbar)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup:
+    name: 3 · Alte Workflow-Läufe aufräumen
+    needs: build
+    if: always()
+    permissions:
+      actions: write
+    uses: ./.github/workflows/cleanup-workflow-runs.yml
+    with:
+      workflow_name: 'AAPS: Upstream-Abgleich + Build'
+      keep_runs: 10
+      keep_threshold: 5
